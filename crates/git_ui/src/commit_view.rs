@@ -187,8 +187,9 @@ pub struct CommitViewOptions {
     /// The zero-based stash index when displaying a stash instead of a regular
     /// commit.
     pub stash: Option<usize>,
-    /// Restricts the displayed diff to this repository-relative file path.
-    /// When absent, all files in the commit are displayed.
+    /// Restricts the displayed diff to the files at or under this
+    /// repository-relative path. When absent, or when the commit changed
+    /// nothing there, all files in the commit are displayed.
     pub file_filter: Option<RepoPath>,
     /// Loads this repository-relative file first, places the cursor at its
     /// first excerpt, and reveals its header at the top of the viewport.
@@ -197,6 +198,31 @@ pub struct CommitViewOptions {
     /// If the file is absent from the displayed diff, normal loading is
     /// unchanged.
     pub reveal_file: Option<RepoPath>,
+}
+
+/// Keeps the changed files at or under `file_filter` and returns the filter that was applied.
+///
+/// A file history follows renames, so a commit from before a rename doesn't contain the current
+/// path. With `fall_back_to_whole_commit`, the whole commit is kept then instead of showing
+/// nothing. Shallow-boundary diffs must not fall back: they are empty on purpose, and loading
+/// their snapshot would show the entire tree instead of the filtered file.
+fn apply_file_filter(
+    commit_diff: &mut CommitDiff,
+    file_filter: Option<RepoPath>,
+    fall_back_to_whole_commit: bool,
+) -> Option<RepoPath> {
+    let file_filter = file_filter?;
+    let matches_filter = |path: &RepoPath| path.starts_with(&file_filter);
+    if fall_back_to_whole_commit
+        && !commit_diff
+            .files
+            .iter()
+            .any(|file| matches_filter(&file.path))
+    {
+        return None;
+    }
+    commit_diff.files.retain(|file| matches_filter(&file.path));
+    Some(file_filter)
 }
 
 impl CommitView {
@@ -223,7 +249,7 @@ impl CommitView {
         commit_sha: String,
         repo: WeakEntity<Repository>,
         workspace: WeakEntity<Workspace>,
-        options: CommitViewOptions,
+        mut options: CommitViewOptions,
         ignore_shallow_boundary: bool,
         window: &mut Window,
         cx: &mut App,
@@ -245,10 +271,13 @@ impl CommitView {
                 let mut commit_diff = commit_diff.log_err()?;
                 let commit_details = commit_details.log_err()?;
 
-                // Filter to specific file if requested
-                if let Some(ref filter_path) = options.file_filter {
-                    commit_diff.files.retain(|f| &f.path == filter_path);
-                }
+                let fall_back_to_whole_commit =
+                    !ignore_shallow_boundary && !commit_diff.is_shallow_boundary;
+                options.file_filter = apply_file_filter(
+                    &mut commit_diff,
+                    options.file_filter.take(),
+                    fall_back_to_whole_commit,
+                );
 
                 let repo = repo.upgrade()?;
 
@@ -1840,6 +1869,68 @@ mod tests {
         commit_view.read_with(cx, |commit_view, cx| {
             assert_eq!(folded_files(commit_view, cx), 0);
         });
+    }
+
+    #[test]
+    fn test_apply_file_filter() {
+        fn commit_diff(paths: &[&str], is_shallow_boundary: bool) -> CommitDiff {
+            CommitDiff {
+                files: paths
+                    .iter()
+                    .map(|path| project::git_store::CommitFile {
+                        path: RepoPath::new(path).unwrap(),
+                        old_text: None,
+                        new_text: Some(String::new()),
+                        is_binary: false,
+                    })
+                    .collect(),
+                is_shallow_boundary,
+            }
+        }
+        fn paths(commit_diff: &CommitDiff) -> Vec<&str> {
+            commit_diff
+                .files
+                .iter()
+                .map(|file| file.path.as_unix_str())
+                .collect()
+        }
+        let changed_paths = ["src/foo.rs", "src/foobar.rs", "src/foo/mod.rs", "README.md"];
+        let filter = |path: &str| Some(RepoPath::new(path).unwrap());
+
+        let mut diff = commit_diff(&changed_paths, false);
+        assert_eq!(apply_file_filter(&mut diff, None, true), None);
+        assert_eq!(paths(&diff), changed_paths);
+
+        let mut diff = commit_diff(&changed_paths, false);
+        assert_eq!(
+            apply_file_filter(&mut diff, filter("src/foo.rs"), true),
+            filter("src/foo.rs")
+        );
+        assert_eq!(paths(&diff), ["src/foo.rs"]);
+
+        let mut diff = commit_diff(&changed_paths, false);
+        assert_eq!(
+            apply_file_filter(&mut diff, filter("src/foo"), true),
+            filter("src/foo"),
+            "a directory keeps the files under it, but not siblings sharing its name as a prefix"
+        );
+        assert_eq!(paths(&diff), ["src/foo/mod.rs"]);
+
+        let mut diff = commit_diff(&changed_paths, false);
+        assert_eq!(
+            apply_file_filter(&mut diff, filter("src/renamed.rs"), true),
+            None,
+            "a commit that doesn't touch the path falls back to the whole commit"
+        );
+        assert_eq!(paths(&diff), changed_paths);
+
+        let mut diff = commit_diff(&[], true);
+        assert_eq!(
+            apply_file_filter(&mut diff, filter("src/foo.rs"), false),
+            filter("src/foo.rs"),
+            "without the fallback, the filter is kept for a later file snapshot"
+        );
+        assert!(diff.files.is_empty());
     }
 
     #[gpui::test]
