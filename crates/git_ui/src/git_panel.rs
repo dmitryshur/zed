@@ -1358,6 +1358,7 @@ pub struct GitPanel {
     stash_entries: GitStash,
     active_tab: GitPanelTab,
     compare_list: Entity<crate::branch_compare::CompareList>,
+    _compare_list_subscription: Subscription,
     commit_history_scroll_handle: UniformListScrollHandle,
     commit_history: CommitHistory,
     focused_history_entry: Option<usize>,
@@ -1750,6 +1751,10 @@ impl GitPanel {
             let model_selector =
                 cx.new(|_| LanguageModelSelector::new(picker).cycle_favorite_models_enabled(false));
 
+            let compare_list =
+                cx.new(|_| crate::branch_compare::CompareList::new(workspace.weak_handle()));
+            let compare_list_subscription = cx.observe(&compare_list, |_, _, cx| cx.notify());
+
             let mut this = Self {
                 active_repository,
                 commit_editor,
@@ -1808,8 +1813,8 @@ impl GitPanel {
                 bulk_staging: None,
                 stash_entries: Default::default(),
                 active_tab: GitPanelTab::Changes,
-                compare_list: cx
-                    .new(|_| crate::branch_compare::CompareList::new(workspace.weak_handle())),
+                compare_list,
+                _compare_list_subscription: compare_list_subscription,
                 commit_history_scroll_handle: UniformListScrollHandle::new(),
                 commit_history: CommitHistory::Loading,
                 focused_history_entry: None,
@@ -2448,6 +2453,10 @@ impl GitPanel {
 
         if self.commit_editor.read(cx).is_focused(window) {
             dispatch_context.add("CommitEditor");
+        } else if self.active_tab == GitPanelTab::Compare
+            && self.compare_list.read(cx).filter_is_focused(window, cx)
+        {
+            dispatch_context.add("CompareFilter");
         } else if self.focus_handle.is_focused(window) {
             return self.list_dispatch_context(cx);
         }
@@ -2468,7 +2477,12 @@ impl GitPanel {
     }
 
     fn list_dispatch_context(&self, cx: &App) -> KeyContext {
-        Self::list_key_context(self.active_tab, cx)
+        let mut dispatch_context = Self::list_key_context(self.active_tab, cx);
+        if self.active_tab == GitPanelTab::Compare && self.compare_list.read(cx).filter_is_visible()
+        {
+            dispatch_context.add("CompareFiltered");
+        }
+        dispatch_context
     }
 
     fn is_list_focused(&self, window: &Window) -> bool {
@@ -10420,7 +10434,12 @@ impl Render for GitPanel {
                         GitPanelTab::Compare => this.child(
                             div()
                                 .id("git-panel-compare-list")
-                                .key_context(self.list_dispatch_context(cx))
+                                // The filter input lives in this subtree, so the list's
+                                // bindings must not apply while typing into it.
+                                .when(
+                                    !self.compare_list.read(cx).filter_is_focused(window, cx),
+                                    |this| this.key_context(self.list_dispatch_context(cx)),
+                                )
                                 .track_focus(&self.list_focus_handle)
                                 .size_full()
                                 .child(self.compare_list.clone()),
