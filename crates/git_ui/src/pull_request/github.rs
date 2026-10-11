@@ -541,6 +541,26 @@ impl GitHubClient {
         Ok(())
     }
 
+    pub(crate) async fn set_reaction(
+        &self,
+        subject_id: &str,
+        content: ReactionContent,
+        add: bool,
+    ) -> Result<()> {
+        let (operation_name, mutation) = if add {
+            ("AddReaction", ADD_REACTION_MUTATION)
+        } else {
+            ("RemoveReaction", REMOVE_REACTION_MUTATION)
+        };
+        self.graphql::<serde_json::Value>(
+            operation_name,
+            mutation,
+            json!({ "subjectId": subject_id, "content": content }),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub(crate) async fn set_thread_resolved(&self, thread_id: &str, resolved: bool) -> Result<()> {
         let (operation_name, mutation) = if resolved {
             ("ResolveReviewThread", RESOLVE_THREAD_MUTATION)
@@ -764,12 +784,76 @@ pub(crate) struct ReviewComment {
     pub(crate) diff_hunk: String,
     #[serde(deserialize_with = "commit_oid")]
     pub(crate) original_commit: Option<Oid>,
+    pub(crate) viewer_can_react: bool,
+    pub(crate) reaction_groups: Vec<ReactionGroup>,
 }
 
 impl ReviewComment {
     pub(crate) fn is_pending(&self) -> bool {
         self.state == "PENDING"
     }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum ReactionContent {
+    ThumbsUp,
+    ThumbsDown,
+    Laugh,
+    Hooray,
+    Confused,
+    Heart,
+    Rocket,
+    Eyes,
+}
+
+impl ReactionContent {
+    /// In the order GitHub offers them.
+    pub(crate) const ALL: [Self; 8] = [
+        Self::ThumbsUp,
+        Self::ThumbsDown,
+        Self::Laugh,
+        Self::Hooray,
+        Self::Confused,
+        Self::Heart,
+        Self::Rocket,
+        Self::Eyes,
+    ];
+
+    pub(crate) fn emoji(self) -> &'static str {
+        match self {
+            Self::ThumbsUp => "👍",
+            Self::ThumbsDown => "👎",
+            Self::Laugh => "😄",
+            Self::Hooray => "🎉",
+            Self::Confused => "😕",
+            Self::Heart => "❤️",
+            Self::Rocket => "🚀",
+            Self::Eyes => "👀",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::ThumbsUp => "Thumbs up",
+            Self::ThumbsDown => "Thumbs down",
+            Self::Laugh => "Laugh",
+            Self::Hooray => "Hooray",
+            Self::Confused => "Confused",
+            Self::Heart => "Heart",
+            Self::Rocket => "Rocket",
+            Self::Eyes => "Eyes",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReactionGroup {
+    pub(crate) content: ReactionContent,
+    pub(crate) viewer_has_reacted: bool,
+    #[serde(rename = "reactors", deserialize_with = "total_count")]
+    pub(crate) count: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -839,6 +923,16 @@ struct GitObject {
 
 fn commit_oid<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Oid>, D::Error> {
     Option::<GitObject>::deserialize(deserializer).map(|commit| commit.map(|commit| commit.oid))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Connection {
+    total_count: u32,
+}
+
+fn total_count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    Connection::deserialize(deserializer).map(|connection| connection.total_count)
 }
 
 #[derive(Deserialize)]
@@ -976,6 +1070,8 @@ fragment CommentFields on PullRequestReviewComment {
   viewerCanDelete
   diffHunk
   originalCommit { oid }
+  viewerCanReact
+  reactionGroups { content viewerHasReacted reactors { totalCount } }
 }
 "#;
 
@@ -1068,6 +1164,22 @@ const DELETE_COMMENT_MUTATION: &str = r#"
 mutation DeletePullRequestReviewComment($commentId: ID!) {
   deletePullRequestReviewComment(input: {id: $commentId}) {
     pullRequestReview { id }
+  }
+}
+"#;
+
+const ADD_REACTION_MUTATION: &str = r#"
+mutation AddReaction($subjectId: ID!, $content: ReactionContent!) {
+  addReaction(input: {subjectId: $subjectId, content: $content}) {
+    reaction { content }
+  }
+}
+"#;
+
+const REMOVE_REACTION_MUTATION: &str = r#"
+mutation RemoveReaction($subjectId: ID!, $content: ReactionContent!) {
+  removeReaction(input: {subjectId: $subjectId, content: $content}) {
+    reaction { content }
   }
 }
 "#;
@@ -1222,7 +1334,12 @@ mod tests {
                 "viewerCanUpdate": true,
                 "viewerCanDelete": true,
                 "diffHunk": "@@ -7,9 +7,9 @@ line 6 of alpha",
-                "originalCommit": { "oid": "ea6f52069f09a6a1051261554041c9f28c223c8d" }
+                "originalCommit": { "oid": "ea6f52069f09a6a1051261554041c9f28c223c8d" },
+                "viewerCanReact": true,
+                "reactionGroups": [
+                    { "content": "THUMBS_UP", "viewerHasReacted": false, "reactors": { "totalCount": 0 } },
+                    { "content": "HOORAY", "viewerHasReacted": true, "reactors": { "totalCount": 2 } }
+                ]
             }]}
         }))
         .unwrap();
@@ -1234,6 +1351,14 @@ mod tests {
         assert_eq!(
             thread.comments[0].original_commit,
             Some("ea6f52069f09a6a1051261554041c9f28c223c8d".parse().unwrap())
+        );
+        assert_eq!(
+            thread.comments[0].reaction_groups[1],
+            ReactionGroup {
+                content: ReactionContent::Hooray,
+                viewer_has_reacted: true,
+                count: 2,
+            }
         );
     }
 }

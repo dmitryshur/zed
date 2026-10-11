@@ -19,7 +19,7 @@ use workspace::{MultiWorkspace, Workspace};
 
 use super::{
     AddPullRequestComment, ReviewPullRequest,
-    github::{CommandOutput, CommandRunner, DiffSide, GlobalCommandRunner},
+    github::{CommandOutput, CommandRunner, DiffSide, GlobalCommandRunner, ReactionContent},
     picker::{NextFilter, PullRequestPicker},
     threads::{CancelComment, SubmitComment},
 };
@@ -77,6 +77,24 @@ impl CommandRunner for FakeRunner {
 }
 
 fn comment_json(id: &str, body: &str, author: &str, pending: bool) -> Value {
+    // GitHub lists every emoji, including those nobody has reacted with.
+    let reaction_groups = [
+        "THUMBS_UP",
+        "THUMBS_DOWN",
+        "LAUGH",
+        "HOORAY",
+        "CONFUSED",
+        "HEART",
+        "ROCKET",
+        "EYES",
+    ]
+    .map(|content| {
+        json!({
+            "content": content,
+            "viewerHasReacted": false,
+            "reactors": { "totalCount": 0 },
+        })
+    });
     json!({
         "id": id,
         "body": body,
@@ -88,6 +106,8 @@ fn comment_json(id: &str, body: &str, author: &str, pending: bool) -> Value {
         "viewerCanDelete": author == "me",
         "diffHunk": "@@ -1,3 +1,3 @@\n fn a() {}\n fn b() {}\n+fn changed() {}",
         "originalCommit": { "oid": HEAD_SHA },
+        "viewerCanReact": !pending,
+        "reactionGroups": reaction_groups,
     })
 }
 
@@ -247,6 +267,35 @@ fn fake_github(threads: Arc<Mutex<Vec<Value>>>, requests: Requests) -> Arc<dyn H
                                 .is_some_and(|comments| !comments.is_empty())
                         });
                         json!({ "data": { "deletePullRequestReviewComment": { "pullRequestReview": { "id": "PRR_0" } } } })
+                    }
+                    "AddReaction" | "RemoveReaction" => {
+                        let add = operation == "AddReaction";
+                        for thread in threads.lock().iter_mut() {
+                            for comment in thread["comments"]["nodes"]
+                                .as_array_mut()
+                                .into_iter()
+                                .flatten()
+                                .filter(|comment| comment["id"] == variables["subjectId"])
+                            {
+                                for group in comment["reactionGroups"]
+                                    .as_array_mut()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter(|group| {
+                                        group["content"] == variables["content"]
+                                            && group["viewerHasReacted"] != json!(add)
+                                    })
+                                {
+                                    let count = group["reactors"]["totalCount"]
+                                        .as_u64()
+                                        .unwrap_or_default();
+                                    group["reactors"]["totalCount"] =
+                                        json!(if add { count + 1 } else { count - 1 });
+                                    group["viewerHasReacted"] = json!(add);
+                                }
+                            }
+                        }
+                        json!({ "data": { "reaction": { "content": variables["content"] } } })
                     }
                     "ResolveReviewThread" => {
                         let thread_id = variables["threadId"].clone();
@@ -878,6 +927,7 @@ fn test_keymaps_name_registered_actions(cx: &mut TestAppContext) {
         "git::EditPullRequestComment".to_string(),
         "git::DeletePullRequestComment".to_string(),
         "git::DeletePullRequestThread".to_string(),
+        "git::ReactToPullRequestComment".to_string(),
         "git::NextPullRequestThread".to_string(),
         "git::PreviousPullRequestThread".to_string(),
         "git::RefreshPullRequest".to_string(),
@@ -1103,6 +1153,88 @@ async fn test_delete_own_thread(cx: &mut TestAppContext) {
             .read_with(cx, |binding, cx| binding.editable_comment_ids("T1", cx))
             .is_empty()
     );
+}
+
+#[gpui::test]
+async fn test_toggle_reaction(cx: &mut TestAppContext) {
+    let (test, cx) = setup(DiffViewStyle::Unified, cx).await;
+    start_review(&test, cx);
+    let view = diff_view(&test, cx);
+    let binding = view
+        .read_with(cx, |view, _| view.review_binding().cloned())
+        .expect("the shown file should be bound to the review");
+    let reaction_requests = |test: &ReviewTest| {
+        test.requests
+            .lock()
+            .iter()
+            .filter(|(name, _)| name.ends_with("Reaction"))
+            .map(|(name, variables)| {
+                (
+                    name.clone(),
+                    variables["subjectId"].clone(),
+                    variables["content"].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    binding.update(cx, |binding, cx| {
+        binding.toggle_reaction("T1", "C1", ReactionContent::ThumbsUp, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        reaction_requests(&test),
+        [("AddReaction".to_string(), json!("C1"), json!("THUMBS_UP"))]
+    );
+    assert_eq!(
+        binding.read_with(cx, |binding, cx| binding.reactions("T1", "C1", cx)),
+        [(ReactionContent::ThumbsUp, 1, true)]
+    );
+
+    binding.update(cx, |binding, cx| {
+        binding.toggle_reaction("T1", "C1", ReactionContent::ThumbsUp, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        reaction_requests(&test).last(),
+        Some(&(
+            "RemoveReaction".to_string(),
+            json!("C1"),
+            json!("THUMBS_UP")
+        )),
+        "a reaction the viewer already has is removed"
+    );
+    assert!(
+        binding
+            .read_with(cx, |binding, cx| binding.reactions("T1", "C1", cx))
+            .is_empty()
+    );
+
+    // The unified view's rows: a, b, the removed line (T2's), changed (T1's), ….
+    let editor = rhs_editor(&view, cx);
+    editor.update_in(cx, |editor, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx);
+    });
+    move_cursor(&editor, 0, cx);
+    cx.dispatch_action(super::ReactToPullRequestComment);
+    cx.run_until_parked();
+    assert!(
+        !binding.read_with(cx, |binding, cx| binding
+            .reaction_menu_deployed("T1", "C3", cx)),
+        "a line without a thread has nothing to react to"
+    );
+
+    move_cursor(&editor, 3, cx);
+    cx.dispatch_action(super::ReactToPullRequestComment);
+    cx.run_until_parked();
+    assert!(
+        binding.read_with(cx, |binding, cx| binding
+            .reaction_menu_deployed("T1", "C3", cx)),
+        "the menu opens for the thread's latest comment"
+    );
+    assert!(!binding.read_with(cx, |binding, cx| {
+        binding.reaction_menu_deployed("T1", "C1", cx)
+    }));
 }
 
 #[gpui::test]

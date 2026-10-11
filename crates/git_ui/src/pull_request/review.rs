@@ -13,7 +13,7 @@ use project::{Project, git_store::Repository};
 use super::{
     github::{
         GitHubClient, GitHubRepository, NewThread, PullRequestDetails, PullRequestFile,
-        ReviewThread, ReviewVerdict,
+        ReactionContent, ReactionGroup, ReviewThread, ReviewVerdict,
     },
     line_mapping::CommentableLines,
     uncommitted_changes_error,
@@ -333,6 +333,69 @@ impl PullRequestReview {
                 this.details
                     .threads
                     .retain(|thread| !thread.comments.is_empty());
+            },
+            cx,
+        )
+    }
+
+    /// Adds the viewer's reaction to a comment, or removes it when they've already reacted with
+    /// it.
+    pub(crate) fn toggle_reaction(
+        &mut self,
+        comment_id: String,
+        content: ReactionContent,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let reacted = self
+            .details
+            .threads
+            .iter()
+            .flat_map(|thread| &thread.comments)
+            .find(|comment| comment.id == comment_id)
+            .and_then(|comment| {
+                comment
+                    .reaction_groups
+                    .iter()
+                    .find(|group| group.content == content)
+            })
+            .is_some_and(|group| group.viewer_has_reacted);
+        let request_comment_id = comment_id.clone();
+        self.mutate(
+            async move |client| {
+                client
+                    .set_reaction(&request_comment_id, content, !reacted)
+                    .await
+            },
+            move |this, ()| {
+                let Some(comment) = this
+                    .details
+                    .threads
+                    .iter_mut()
+                    .flat_map(|thread| &mut thread.comments)
+                    .find(|comment| comment.id == comment_id)
+                else {
+                    return;
+                };
+                match comment
+                    .reaction_groups
+                    .iter_mut()
+                    .find(|group| group.content == content)
+                {
+                    Some(group) => {
+                        group.viewer_has_reacted = !reacted;
+                        group.count = if reacted {
+                            group.count.saturating_sub(1)
+                        } else {
+                            group.count + 1
+                        };
+                    }
+                    None if !reacted => comment.reaction_groups.push(ReactionGroup {
+                        content,
+                        viewer_has_reacted: true,
+                        count: 1,
+                    }),
+                    None => {}
+                }
             },
             cx,
         )

@@ -22,15 +22,15 @@ use language::{Buffer, BufferEvent, LanguageRegistry, Point};
 use markdown::{Markdown, MarkdownElement};
 use multi_buffer::MultiBufferRow;
 use time::OffsetDateTime;
-use ui::{Chip, Tooltip, prelude::*};
+use ui::{Chip, ContextMenu, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::Workspace;
 
 use super::{
     AddPullRequestComment, DeletePullRequestComment, DeletePullRequestThread,
     EditPullRequestComment, NextPullRequestThread, PreviousPullRequestThread,
-    TogglePullRequestThreadResolved,
-    github::{DiffSide, NewThread, ReviewComment, ReviewThread, SubjectType},
+    ReactToPullRequestComment, TogglePullRequestThreadResolved,
+    github::{DiffSide, NewThread, ReactionContent, ReviewComment, ReviewThread, SubjectType},
     line_mapping::{LineMap, locate_by_diff_hunk},
     review::{PullRequestReview, PullRequestReviewEvent, ReviewRange},
 };
@@ -62,6 +62,7 @@ enum CommentChange {
     Edit,
     Delete,
     DeleteThread,
+    React,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -275,7 +276,7 @@ impl ReviewEditorBinding {
                     move |_: &EditPullRequestComment, window, cx| {
                         binding
                             .update(cx, |binding, cx| {
-                                binding.change_own_comment_at_cursor(
+                                binding.change_comment_at_cursor(
                                     side,
                                     CommentChange::Edit,
                                     window,
@@ -290,7 +291,7 @@ impl ReviewEditorBinding {
                     move |_: &DeletePullRequestComment, window, cx| {
                         binding
                             .update(cx, |binding, cx| {
-                                binding.change_own_comment_at_cursor(
+                                binding.change_comment_at_cursor(
                                     side,
                                     CommentChange::Delete,
                                     window,
@@ -305,9 +306,24 @@ impl ReviewEditorBinding {
                     move |_: &DeletePullRequestThread, window, cx| {
                         binding
                             .update(cx, |binding, cx| {
-                                binding.change_own_comment_at_cursor(
+                                binding.change_comment_at_cursor(
                                     side,
                                     CommentChange::DeleteThread,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .log_err();
+                    }
+                }),
+                editor.register_action({
+                    let binding = binding.clone();
+                    move |_: &ReactToPullRequestComment, window, cx| {
+                        binding
+                            .update(cx, |binding, cx| {
+                                binding.change_comment_at_cursor(
+                                    side,
+                                    CommentChange::React,
                                     window,
                                     cx,
                                 )
@@ -982,7 +998,7 @@ impl ReviewEditorBinding {
         }
     }
 
-    fn change_own_comment_at_cursor(
+    fn change_comment_at_cursor(
         &mut self,
         side: EditorSide,
         change: CommentChange,
@@ -997,6 +1013,7 @@ impl ReviewEditorBinding {
             CommentChange::Edit => view.edit_last_own(window, cx),
             CommentChange::Delete => view.delete_last_own(window, cx),
             CommentChange::DeleteThread => view.delete_thread(window, cx),
+            CommentChange::React => view.open_reaction_menu(window, cx),
         });
         if let Err(error) = result {
             self.show_error(error, cx);
@@ -1132,6 +1149,64 @@ impl ReviewEditorBinding {
                     ..
                 })
             )
+        })
+    }
+
+    /// A comment's reactions that have a count: each emoji, its count, and whether the viewer
+    /// reacted with it.
+    pub(crate) fn reactions(
+        &self,
+        thread_id: &str,
+        comment_id: &str,
+        cx: &App,
+    ) -> Vec<(ReactionContent, u32, bool)> {
+        self.thread_views
+            .get(thread_id)
+            .and_then(|view| {
+                let comment = view
+                    .read(cx)
+                    .thread
+                    .comments
+                    .iter()
+                    .find(|comment| comment.id == comment_id)?;
+                Some(
+                    comment
+                        .reaction_groups
+                        .iter()
+                        .filter(|group| group.count > 0)
+                        .map(|group| (group.content, group.count, group.viewer_has_reacted))
+                        .collect(),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    /// Toggles the viewer's reaction the way the reaction menu and chips do.
+    pub(crate) fn toggle_reaction(
+        &self,
+        thread_id: &str,
+        comment_id: &str,
+        content: ReactionContent,
+        cx: &mut App,
+    ) {
+        if let Some(view) = self.thread_views.get(thread_id) {
+            view.update(cx, |view, cx| {
+                view.toggle_reaction(comment_id.to_string(), content, cx)
+            });
+        }
+    }
+
+    pub(crate) fn reaction_menu_deployed(
+        &self,
+        thread_id: &str,
+        comment_id: &str,
+        cx: &App,
+    ) -> bool {
+        self.thread_views.get(thread_id).is_some_and(|view| {
+            view.read(cx)
+                .reaction_menus
+                .get(comment_id)
+                .is_some_and(PopoverMenuHandle::is_deployed)
         })
     }
 }
@@ -1323,6 +1398,8 @@ pub(crate) struct ThreadView {
     editor_focus: Option<WeakFocusHandle>,
     pending_task: Option<Task<()>>,
     error: Option<SharedString>,
+    /// Each comment's reaction menu, so the menu can also be opened from the keyboard.
+    reaction_menus: HashMap<String, PopoverMenuHandle<ContextMenu>>,
 }
 
 impl ThreadView {
@@ -1345,6 +1422,7 @@ impl ThreadView {
             editor_focus,
             pending_task: None,
             error: None,
+            reaction_menus: HashMap::default(),
         };
         this.set_thread(thread, outdated, this.editor_focus.clone(), cx);
         this
@@ -1380,6 +1458,15 @@ impl ThreadView {
                 (comment.id.clone(), markdown)
             })
             .collect();
+        self.reaction_menus.retain(|comment_id, _| {
+            thread
+                .comments
+                .iter()
+                .any(|comment| comment.id == *comment_id)
+        });
+        for comment in &thread.comments {
+            self.reaction_menus.entry(comment.id.clone()).or_default();
+        }
         self.thread = thread;
         self.outdated = outdated;
         self.editor_focus = editor_focus;
@@ -1610,6 +1697,43 @@ impl ThreadView {
         .detach();
     }
 
+    fn toggle_reaction(
+        &mut self,
+        comment_id: String,
+        content: ReactionContent,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_mutation(
+            move |review, _, cx| review.toggle_reaction(comment_id, content, cx),
+            cx,
+        );
+    }
+
+    /// Opens the reaction menu of the latest comment the viewer can react to.
+    fn open_reaction_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        let comment = self
+            .thread
+            .comments
+            .iter()
+            .rev()
+            .find(|comment| comment.viewer_can_react)
+            .context("There's no comment in this thread you can react to")?;
+        let menu = self
+            .reaction_menus
+            .get(&comment.id)
+            .cloned()
+            .context("The comment's reaction menu is missing")?;
+        if self.expanded {
+            menu.show(window, cx);
+        } else {
+            // A collapsed thread hasn't drawn the menu's button, which the menu opens from.
+            self.expanded = true;
+            cx.notify();
+            cx.on_next_frame(window, move |_, window, cx| menu.show(window, cx));
+        }
+        Ok(())
+    }
+
     fn run_mutation(
         &mut self,
         mutation: impl FnOnce(
@@ -1694,6 +1818,9 @@ impl ThreadView {
                                         this.delete_comment(delete_id.clone(), window, cx);
                                     })),
                             )
+                        })
+                        .when(comment.viewer_can_react && !editing, |row| {
+                            row.child(self.render_reaction_menu(index, comment, cx))
                         }),
                 )
                 .child(if editing {
@@ -1702,6 +1829,106 @@ impl ThreadView {
                     MarkdownElement::new(markdown.clone(), editor::hover_markdown_style(window, cx))
                         .into_any_element()
                 })
+                .children(self.render_reactions(index, comment, cx))
+                .into_any_element(),
+        )
+    }
+
+    fn render_reaction_menu(
+        &self,
+        index: usize,
+        comment: &ReviewComment,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let menu = self
+            .reaction_menus
+            .get(&comment.id)
+            .cloned()
+            .unwrap_or_default();
+        let reacted = comment
+            .reaction_groups
+            .iter()
+            .filter(|group| group.viewer_has_reacted)
+            .map(|group| group.content)
+            .collect::<HashSet<_>>();
+        let this = cx.entity().downgrade();
+        let comment_id = comment.id.clone();
+        PopoverMenu::new(("reaction-menu", index))
+            .with_handle(menu)
+            .anchor(gpui::Anchor::TopRight)
+            .trigger_with_tooltip(
+                IconButton::new(("react-to-comment", index), IconName::ThumbsUp)
+                    .icon_size(IconSize::XSmall)
+                    .disabled(self.pending_task.is_some()),
+                Tooltip::text("React"),
+            )
+            .menu(move |window, cx| {
+                let this = this.clone();
+                let comment_id = comment_id.clone();
+                let reacted = reacted.clone();
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    ReactionContent::ALL
+                        .into_iter()
+                        .fold(menu, |menu, content| {
+                            let this = this.clone();
+                            let comment_id = comment_id.clone();
+                            menu.toggleable_entry(
+                                format!("{}  {}", content.emoji(), content.label()),
+                                reacted.contains(&content),
+                                IconPosition::End,
+                                None,
+                                move |_, cx| {
+                                    this.update(cx, |this, cx| {
+                                        this.toggle_reaction(comment_id.clone(), content, cx)
+                                    })
+                                    .log_err();
+                                },
+                            )
+                        })
+                }))
+            })
+    }
+
+    /// A chip for each emoji the comment has reactions with. Clicking one toggles the viewer's.
+    fn render_reactions(
+        &self,
+        index: usize,
+        comment: &ReviewComment,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let groups = comment
+            .reaction_groups
+            .iter()
+            .filter(|group| group.count > 0)
+            .collect::<Vec<_>>();
+        if groups.is_empty() {
+            return None;
+        }
+        let disabled = !comment.viewer_can_react || self.pending_task.is_some();
+        Some(
+            h_flex()
+                .id(("comment-reactions", index))
+                .flex_wrap()
+                .gap_1()
+                .children(groups.into_iter().enumerate().map(|(position, group)| {
+                    let content = group.content;
+                    let comment_id = comment.id.clone();
+                    Button::new(
+                        ("reaction", position),
+                        format!("{} {}", content.emoji(), group.count),
+                    )
+                    .label_size(LabelSize::Small)
+                    .style(if group.viewer_has_reacted {
+                        ButtonStyle::Tinted(TintColor::Accent)
+                    } else {
+                        ButtonStyle::Outlined
+                    })
+                    .tooltip(Tooltip::text(content.label()))
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_reaction(comment_id.clone(), content, cx);
+                    }))
+                }))
                 .into_any_element(),
         )
     }

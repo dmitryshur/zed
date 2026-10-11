@@ -58,6 +58,9 @@ actions!(
         /// Deletes every comment in the review thread on the current line, after confirming.
         /// Only works when all of the thread's comments are yours.
         DeletePullRequestThread,
+        /// Opens the reaction menu for the latest comment in the review thread on the current
+        /// line.
+        ReactToPullRequestComment,
         /// Moves to the next review thread of the shown file.
         NextPullRequestThread,
         /// Moves to the previous review thread of the shown file.
