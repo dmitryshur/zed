@@ -1237,7 +1237,8 @@ fn confirm_discard(
     discard: impl FnOnce(&mut Window, &mut App) + 'static,
 ) {
     if editor.read(cx).text(cx).trim().is_empty() {
-        discard(window, cx);
+        // Callers are usually in the middle of updating the view that `discard` updates.
+        window.defer(cx, discard);
         return;
     }
     let answer = window.prompt(

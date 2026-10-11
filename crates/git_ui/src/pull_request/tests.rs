@@ -21,7 +21,7 @@ use super::{
     AddPullRequestComment, ReviewPullRequest,
     github::{CommandOutput, CommandRunner, DiffSide, GlobalCommandRunner},
     picker::{NextFilter, PullRequestPicker},
-    threads::SubmitComment,
+    threads::{CancelComment, SubmitComment},
 };
 use crate::{branch_compare::CompareDiffView, git_panel::GitPanel};
 
@@ -1028,6 +1028,40 @@ async fn test_edit_and_delete_own_published_comment(cx: &mut TestAppContext) {
             .is_empty(),
         "the thread keeps only the other comments"
     );
+}
+
+#[gpui::test]
+async fn test_cancel_empty_reply(cx: &mut TestAppContext) {
+    let (test, cx) = setup(DiffViewStyle::Unified, cx).await;
+    start_review(&test, cx);
+    let view = diff_view(&test, cx);
+    let binding = view
+        .read_with(cx, |view, _| view.review_binding().cloned())
+        .expect("the shown file should be bound to the review");
+
+    // The unified view's rows: a, b, the removed line (T2's), changed (T1's), ….
+    let editor = rhs_editor(&view, cx);
+    editor.update_in(cx, |editor, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx);
+    });
+    move_cursor(&editor, 3, cx);
+    cx.dispatch_action(AddPullRequestComment);
+    cx.run_until_parked();
+    assert!(binding.read_with(cx, |binding, cx| binding.is_replying("T1", cx)));
+
+    cx.dispatch_action(CancelComment);
+    cx.run_until_parked();
+    assert!(
+        !cx.has_pending_prompt(),
+        "an empty reply closes without asking"
+    );
+    assert!(!binding.read_with(cx, |binding, cx| binding.is_replying("T1", cx)));
+    cx.update(|window, cx| {
+        assert!(
+            editor.focus_handle(cx).is_focused(window),
+            "focus returns to the diff"
+        );
+    });
 }
 
 #[gpui::test]
