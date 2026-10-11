@@ -27,8 +27,9 @@ use util::ResultExt as _;
 use workspace::Workspace;
 
 use super::{
-    AddPullRequestComment, DeletePullRequestComment, EditPullRequestComment, NextPullRequestThread,
-    PreviousPullRequestThread, TogglePullRequestThreadResolved,
+    AddPullRequestComment, DeletePullRequestComment, DeletePullRequestThread,
+    EditPullRequestComment, NextPullRequestThread, PreviousPullRequestThread,
+    TogglePullRequestThreadResolved,
     github::{DiffSide, NewThread, ReviewComment, ReviewThread, SubjectType},
     line_mapping::{LineMap, locate_by_diff_hunk},
     review::{PullRequestReview, PullRequestReviewEvent, ReviewRange},
@@ -60,6 +61,7 @@ pub(crate) struct ReviewFileContext {
 enum CommentChange {
     Edit,
     Delete,
+    DeleteThread,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -291,6 +293,21 @@ impl ReviewEditorBinding {
                                 binding.change_own_comment_at_cursor(
                                     side,
                                     CommentChange::Delete,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .log_err();
+                    }
+                }),
+                editor.register_action({
+                    let binding = binding.clone();
+                    move |_: &DeletePullRequestThread, window, cx| {
+                        binding
+                            .update(cx, |binding, cx| {
+                                binding.change_own_comment_at_cursor(
+                                    side,
+                                    CommentChange::DeleteThread,
                                     window,
                                     cx,
                                 )
@@ -979,6 +996,7 @@ impl ReviewEditorBinding {
         let result = view.update(cx, |view, cx| match change {
             CommentChange::Edit => view.edit_last_own(window, cx),
             CommentChange::Delete => view.delete_last_own(window, cx),
+            CommentChange::DeleteThread => view.delete_thread(window, cx),
         });
         if let Err(error) = result {
             self.show_error(error, cx);
@@ -1520,6 +1538,36 @@ impl ThreadView {
         Ok(())
     }
 
+    /// Deletes every comment in the thread, after confirming. GitHub only lets the viewer delete
+    /// their own comments, so a thread with anyone else's is refused rather than partly deleted.
+    fn delete_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        let comments = &self.thread.comments;
+        anyhow::ensure!(
+            comments.iter().all(can_delete),
+            "You can only delete a thread when all of its comments are yours"
+        );
+        if let [comment] = comments.as_slice() {
+            self.delete_comment(comment.id.clone(), window, cx);
+            return Ok(());
+        }
+        let (message, detail) = if comments.iter().all(ReviewComment::is_pending) {
+            ("Delete this pending thread?", None)
+        } else {
+            (
+                "Delete this thread from GitHub?",
+                Some("Everyone on the pull request will stop seeing its comments."),
+            )
+        };
+        // Newest first, so a failure part way leaves the start of the conversation.
+        let comment_ids = comments
+            .iter()
+            .rev()
+            .map(|comment| comment.id.clone())
+            .collect();
+        self.confirm_delete(message, detail, comment_ids, window, cx);
+        Ok(())
+    }
+
     fn delete_comment(&mut self, comment_id: String, window: &mut Window, cx: &mut Context<Self>) {
         let (message, detail) = if self.is_pending(&comment_id) {
             ("Delete this pending comment?", None)
@@ -1529,6 +1577,17 @@ impl ThreadView {
                 Some("Everyone on the pull request will stop seeing it."),
             )
         };
+        self.confirm_delete(message, detail, vec![comment_id], window, cx);
+    }
+
+    fn confirm_delete(
+        &mut self,
+        message: &str,
+        detail: Option<&str>,
+        comment_ids: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let answer = window.prompt(
             PromptLevel::Warning,
             message,
@@ -1542,7 +1601,7 @@ impl ThreadView {
             }
             this.update(cx, |this, cx| {
                 this.run_mutation(
-                    move |review, _, cx| review.delete_comment(comment_id, cx),
+                    move |review, _, cx| review.delete_comments(comment_ids, cx),
                     cx,
                 );
             })

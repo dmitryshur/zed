@@ -55,6 +55,9 @@ actions!(
         /// Deletes your latest comment in the review thread on the current line, after
         /// confirming.
         DeletePullRequestComment,
+        /// Deletes every comment in the review thread on the current line, after confirming.
+        /// Only works when all of the thread's comments are yours.
+        DeletePullRequestThread,
         /// Moves to the next review thread of the shown file.
         NextPullRequestThread,
         /// Moves to the previous review thread of the shown file.

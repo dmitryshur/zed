@@ -297,6 +297,8 @@ struct ReviewTest {
     fs: Arc<FakeFs>,
     runner: Arc<FakeRunner>,
     requests: Requests,
+    /// The threads GitHub has, which a test can replace before starting the review.
+    threads: Arc<Mutex<Vec<Value>>>,
 }
 
 async fn setup(
@@ -408,6 +410,7 @@ async fn setup(
             fs,
             runner,
             requests,
+            threads,
         },
         cx,
     )
@@ -874,6 +877,7 @@ fn test_keymaps_name_registered_actions(cx: &mut TestAppContext) {
         "git::TogglePullRequestThreadResolved".to_string(),
         "git::EditPullRequestComment".to_string(),
         "git::DeletePullRequestComment".to_string(),
+        "git::DeletePullRequestThread".to_string(),
         "git::NextPullRequestThread".to_string(),
         "git::PreviousPullRequestThread".to_string(),
         "git::RefreshPullRequest".to_string(),
@@ -1027,6 +1031,77 @@ async fn test_edit_and_delete_own_published_comment(cx: &mut TestAppContext) {
             .read_with(cx, |binding, cx| binding.editable_comment_ids("T1", cx))
             .is_empty(),
         "the thread keeps only the other comments"
+    );
+}
+
+#[gpui::test]
+async fn test_delete_own_thread(cx: &mut TestAppContext) {
+    let (test, cx) = setup(DiffViewStyle::Unified, cx).await;
+    *test.threads.lock() = vec![
+        thread_json(
+            "T1",
+            "src/lib.rs",
+            "RIGHT",
+            3,
+            vec![
+                comment_json("C1", "Why rename it?", "me", false),
+                comment_json("C3", "And its callers", "me", true),
+            ],
+        ),
+        thread_json(
+            "T2",
+            "src/lib.rs",
+            "LEFT",
+            3,
+            vec![
+                comment_json("C2", "Was this used?", "bob", false),
+                comment_json("C4", "Not anymore", "me", false),
+            ],
+        ),
+    ];
+    start_review(&test, cx);
+    let view = diff_view(&test, cx);
+    let binding = view
+        .read_with(cx, |view, _| view.review_binding().cloned())
+        .expect("the shown file should be bound to the review");
+    let deleted_ids = |test: &ReviewTest| {
+        test.requests
+            .lock()
+            .iter()
+            .filter(|(name, _)| name == "DeletePullRequestReviewComment")
+            .filter_map(|(_, variables)| variables["commentId"].as_str().map(str::to_string))
+            .collect::<Vec<_>>()
+    };
+
+    // The unified view's rows: a, b, the removed line (T2's), changed (T1's), ….
+    let editor = rhs_editor(&view, cx);
+    editor.update_in(cx, |editor, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx);
+    });
+    move_cursor(&editor, 2, cx);
+    cx.dispatch_action(super::DeletePullRequestThread);
+    cx.run_until_parked();
+    assert!(
+        !cx.has_pending_prompt(),
+        "a thread with someone else's comment can't be deleted"
+    );
+    assert!(deleted_ids(&test).is_empty());
+
+    move_cursor(&editor, 3, cx);
+    cx.dispatch_action(super::DeletePullRequestThread);
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt(), "deleting asks first");
+    cx.simulate_prompt_answer("Delete");
+    cx.run_until_parked();
+    assert_eq!(
+        deleted_ids(&test),
+        ["C3", "C1"],
+        "every comment is deleted, newest first"
+    );
+    assert!(
+        binding
+            .read_with(cx, |binding, cx| binding.editable_comment_ids("T1", cx))
+            .is_empty()
     );
 }
 

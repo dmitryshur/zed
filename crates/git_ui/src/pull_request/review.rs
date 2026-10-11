@@ -311,17 +311,24 @@ impl PullRequestReview {
         )
     }
 
-    pub(crate) fn delete_comment(
+    pub(crate) fn delete_comments(
         &mut self,
-        comment_id: String,
+        comment_ids: Vec<String>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        let request_comment_id = comment_id.clone();
+        let request_comment_ids = comment_ids.clone();
         self.mutate(
-            async move |client| client.delete_comment(&request_comment_id).await,
+            async move |client| {
+                for comment_id in &request_comment_ids {
+                    client.delete_comment(comment_id).await?;
+                }
+                Ok(())
+            },
             move |this, ()| {
                 for thread in &mut this.details.threads {
-                    thread.comments.retain(|comment| comment.id != comment_id);
+                    thread
+                        .comments
+                        .retain(|comment| !comment_ids.contains(&comment.id));
                 }
                 this.details
                     .threads
