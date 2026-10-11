@@ -3215,6 +3215,62 @@ fn test_only_focused_editor_blinks_across_window_activation(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+async fn test_focus_returns_to_block_only_while_drawn(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_state("ˇone\ntwo");
+    let block_focus = cx.update(|_, cx| cx.focus_handle());
+    // Stands in for something outside the editor, such as a prompt.
+    let outside_focus = cx.update(|_, cx| cx.focus_handle());
+    let block_ids = cx.update_editor(|editor, _, cx| {
+        let snapshot = editor.buffer.read(cx).snapshot(cx);
+        let block_focus = block_focus.clone();
+        editor.insert_blocks(
+            [BlockProperties {
+                style: BlockStyle::Fixed,
+                placement: BlockPlacement::Below(snapshot.anchor_after(Point::new(0, 0))),
+                height: Some(1),
+                render: Arc::new(move |_| div().track_focus(&block_focus).size_full().into_any()),
+                priority: 0,
+            }],
+            None,
+            cx,
+        )
+    });
+    let editor_focus = cx.update_editor(|editor, _, _| editor.focus_handle.clone());
+    let focus = |handle: &FocusHandle, cx: &mut EditorTestContext| {
+        cx.update(|window, cx| window.focus(handle, cx));
+        cx.run_until_parked();
+    };
+
+    // Focus-out events, which make the editor remember its focused block, only reach an
+    // active window.
+    cx.update(|window, _| window.activate_window());
+    focus(&block_focus, &mut cx);
+    focus(&outside_focus, &mut cx);
+    focus(&editor_focus, &mut cx);
+    cx.update(|window, _| {
+        assert!(
+            block_focus.is_focused(window),
+            "the editor gives focus back to its block"
+        );
+    });
+
+    focus(&outside_focus, &mut cx);
+    cx.update_editor(|editor, window, cx| {
+        editor.remove_blocks(block_ids.into_iter().collect(), None, cx);
+        window.focus(&editor.focus_handle, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, _| {
+        assert!(
+            editor_focus.is_focused(window),
+            "a removed block doesn't take focus back"
+        );
+    });
+}
+
+#[gpui::test]
 fn test_beginning_end_of_line_ignore_soft_wrap(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let move_to_beg = MoveToBeginningOfLine {

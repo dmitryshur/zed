@@ -10996,6 +10996,9 @@ impl Editor {
             .last_focused_descendant
             .take()
             .and_then(|descendant| descendant.upgrade())
+            // A block removed while focus was outside the editor can still be alive, but
+            // focusing it would leave nothing on screen focused.
+            .filter(|descendant| self.focus_handle.contains(descendant, window))
         {
             window.focus(&descendant, cx);
         } else {
