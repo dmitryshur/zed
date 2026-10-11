@@ -1,3 +1,6 @@
+use std::any::TypeId;
+
+use collections::HashMap;
 use gpui::{
     AnyView, App, DismissEvent, Entity, EventEmitter, FocusHandle, Global, ManagedView,
     MouseButton, Subscription, WeakFocusHandle,
@@ -58,6 +61,12 @@ pub trait ModalView: ManagedView {
     fn fade_out_background(&self) -> bool {
         false
     }
+
+    /// Whether the modal layer keeps this modal when it closes, one per modal type, so
+    /// [`ModalLayer::resume_modal`] can show it again as it was left.
+    fn resumable(&self) -> bool {
+        false
+    }
 }
 
 trait ModalViewHandle {
@@ -66,6 +75,8 @@ trait ModalViewHandle {
     fn focus_handle(&self, cx: &App) -> FocusHandle;
     fn subscribe_dismiss(&self, window: &mut Window, cx: &mut Context<ModalLayer>) -> Subscription;
     fn fade_out_background(&self, cx: &mut App) -> bool;
+    fn resumable(&self, cx: &App) -> bool;
+    fn boxed_clone(&self) -> Box<dyn ModalViewHandle>;
 }
 
 impl<V: ModalView> ModalViewHandle for Entity<V> {
@@ -90,6 +101,14 @@ impl<V: ModalView> ModalViewHandle for Entity<V> {
     fn fade_out_background(&self, cx: &mut App) -> bool {
         self.read(cx).fade_out_background()
     }
+
+    fn resumable(&self, cx: &App) -> bool {
+        self.read(cx).resumable()
+    }
+
+    fn boxed_clone(&self) -> Box<dyn ModalViewHandle> {
+        Box::new(self.clone())
+    }
 }
 
 pub struct ActiveModal {
@@ -105,6 +124,9 @@ pub struct ModalLayer {
     // can reveal it again with its exact prior state. Left intact across
     // non-reopenable modals (e.g. the command palette), which may trigger the reopen.
     stashed_modal: Option<Box<dyn ModalViewHandle>>,
+    // The last closed modal of each resumable type, kept apart from `stashed_modal` so
+    // that opening other pickers doesn't replace it.
+    resumable_modals: HashMap<TypeId, Box<dyn ModalViewHandle>>,
     // Set when a reveal was requested while another modal was still active (e.g. one
     // that is dismissed only after the reopen action fires). The reveal then happens
     // once that modal closes, so it doesn't matter whether the triggering modal is
@@ -128,6 +150,7 @@ impl ModalLayer {
         Self {
             active_modal: None,
             stashed_modal: None,
+            resumable_modals: HashMap::default(),
             reveal_stash_when_free: false,
             dismiss_on_focus_lost: false,
         }
@@ -214,6 +237,47 @@ impl ModalLayer {
         true
     }
 
+    /// Shows the last closed modal of type `V` again, as it was left, after calling
+    /// `prepare` on it. Returns whether a modal of type `V` is now showing.
+    ///
+    /// An active modal of another type is hidden first, as in [`Self::toggle_modal`].
+    pub fn resume_modal<V: ModalView>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        prepare: impl FnOnce(&mut V, &mut Window, &mut Context<V>),
+    ) -> bool {
+        if self.active_modal::<V>().is_some() {
+            return true;
+        }
+        let Some(modal) = self.resumable_modals.remove(&TypeId::of::<V>()) else {
+            return false;
+        };
+        let Ok(entity) = modal.view().downcast::<V>() else {
+            return false;
+        };
+        self.reveal_stash_when_free = false;
+        let mut previous_focus_handle = window.focused(cx);
+        if let Some(active_modal) = &self.active_modal {
+            previous_focus_handle = active_modal.previous_focus_handle.clone();
+            if !self.hide_modal(window, cx) {
+                self.resumable_modals.insert(TypeId::of::<V>(), modal);
+                return false;
+            }
+        }
+        if self
+            .stashed_modal
+            .as_ref()
+            .is_some_and(|stashed| stashed.view().entity_id() == entity.entity_id())
+        {
+            self.stashed_modal = None;
+        }
+        entity.update(cx, |modal, cx| prepare(modal, window, cx));
+        self.show_modal(modal, previous_focus_handle, window, cx);
+        cx.emit(ModalOpenedEvent);
+        true
+    }
+
     /// Attempts to hide the currently active modal.
     ///
     /// The modal's `on_before_dismiss` method is called to determine if dismissal should proceed.
@@ -246,6 +310,12 @@ impl ModalLayer {
                 && active_modal.focus_handle.contains_focused(window, cx)
             {
                 previous_focus.focus(window, cx);
+            }
+            if active_modal.modal.resumable(cx) {
+                self.resumable_modals.insert(
+                    active_modal.modal.view().entity_type(),
+                    active_modal.modal.boxed_clone(),
+                );
             }
             if reopenable {
                 self.stashed_modal = Some(active_modal.modal);

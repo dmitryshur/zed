@@ -34,6 +34,9 @@ actions!(text_finder, [ToProjectSearch, Fold, Unfold, ToggleFoldAll]);
 pub struct TextFinder {
     picker: Entity<Picker<Delegate>>,
     workspace_id: Option<WorkspaceId>,
+    /// Set once the matches have been handed to a project search tab, after which this
+    /// finder is empty and not worth resuming.
+    moved_to_project_search: bool,
     _subscription: Subscription,
 }
 
@@ -128,19 +131,43 @@ impl TextFinder {
         _window: Option<&mut Window>,
         _: &mut Context<Workspace>,
     ) {
-        pub use zed_actions::text_finder::Toggle;
+        pub use zed_actions::text_finder::{Resume, Toggle};
         workspace.register_action(|workspace, _: &Toggle, window, cx| {
-            let Some(text_picker) = workspace.active_modal::<Self>(cx) else {
-                let seed_query = Self::seed_query(workspace, window, cx);
-                Self::open(seed_query, window, cx).detach();
-                return;
-            };
+            Self::toggle(workspace, window, cx);
+        });
+        workspace.register_action(|workspace, _: &Resume, window, cx| {
+            // A selection means the user wants to search for it, as `Toggle` would.
+            let resumed = workspace.active_modal::<Self>(cx).is_none()
+                && Self::active_item_query(workspace, window, cx).is_none()
+                && workspace.resume_modal::<Self>(window, cx, Self::prepare_resume);
+            if !resumed {
+                Self::toggle(workspace, window, cx);
+            }
+        });
+    }
 
-            text_picker.update(cx, |text_picker, cx| {
-                text_picker.picker.update(cx, |picker, cx| {
-                    picker.cycle_selection(window, cx);
-                });
-            })
+    fn toggle(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+        let Some(text_picker) = workspace.active_modal::<Self>(cx) else {
+            let seed_query = Self::seed_query(workspace, window, cx);
+            Self::open(seed_query, window, cx).detach();
+            return;
+        };
+
+        text_picker.update(cx, |text_picker, cx| {
+            text_picker.picker.update(cx, |picker, cx| {
+                picker.cycle_selection(window, cx);
+            });
+        })
+    }
+
+    /// Readies a finder that is shown again as it was left: brings its matches up to date
+    /// with edits made since it closed, without searching again, and selects the query so
+    /// that typing starts a new search.
+    fn prepare_resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker.update(cx, |picker, cx| {
+            picker.delegate.refresh_matches(cx);
+            picker.select_query(window, cx);
+            cx.notify();
         });
     }
 
@@ -177,6 +204,7 @@ impl TextFinder {
     ) {
         let picker = Entity::clone(&self.picker);
         let workspace = self.weak_workspace(cx);
+        self.moved_to_project_search = true;
 
         let connected_task = self.take_search_task(cx);
         let project_search_view = self.project_search_view(cx);
@@ -477,6 +505,7 @@ impl TextFinder {
         Self {
             picker,
             workspace_id,
+            moved_to_project_search: false,
             _subscription: subscription,
         }
     }
@@ -511,6 +540,10 @@ impl ModalView for TextFinder {
         store_last_search(self.workspace_id, query, options, cx);
         DismissDecision::Dismiss(true)
     }
+
+    fn resumable(&self) -> bool {
+        !self.moved_to_project_search
+    }
 }
 
 impl EventEmitter<DismissEvent> for TextFinder {}
@@ -531,14 +564,48 @@ pub struct SearchMatch {
     pub line_number: u32,
 }
 
+impl SearchMatch {
+    fn new(
+        path: ProjectPath,
+        buffer: Entity<Buffer>,
+        anchor_range: Range<Anchor>,
+        snapshot: &text::BufferSnapshot,
+    ) -> Self {
+        let start_offset: usize = snapshot.summary_for_anchor(&anchor_range.start);
+        let end_offset: usize = snapshot.summary_for_anchor(&anchor_range.end);
+        let point = snapshot.offset_to_point(start_offset);
+        Self {
+            path,
+            buffer,
+            anchor_range,
+            range: start_offset..end_offset,
+            match_start_byte_column: point.column,
+            line_number: point.row + 1,
+        }
+    }
+
+    /// Recomputes the offsets and position from the anchors, which follow the edits
+    /// made since the match was found.
+    fn refresh(&mut self, cx: &App) {
+        *self = Self::new(
+            self.path.clone(),
+            self.buffer.clone(),
+            self.anchor_range.clone(),
+            self.buffer.read(cx),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
+    use editor::{DisplayPoint, SelectionEffects, display_map::DisplayRow};
     use gpui::{TestAppContext, VisualTestContext};
     use project::{FakeFs, Project};
     use serde_json::json;
     use settings::SettingsStore;
+    use std::time::Duration;
     use util::path;
     use workspace::MultiWorkspace;
 
@@ -742,6 +809,169 @@ mod tests {
                 "highlighting should be dropped once the regex filter is off"
             );
         });
+    }
+
+    /// Opens `/dir/one.rs` in an editor, so actions dispatch through the workspace, and
+    /// returns the workspace, the editor and the test context.
+    async fn workspace_with_open_file(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, Entity<Editor>, &mut VisualTestContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/dir"),
+            json!({"one.rs": "const ONE: usize = 1;\nconst TWO: usize = ONE + ONE;\n"}),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+
+        let item = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    path!("/dir/one.rs").into(),
+                    workspace::OpenOptions::default(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let editor = item.downcast::<Editor>().unwrap();
+        (workspace, editor, cx)
+    }
+
+    fn active_finder(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<TextFinder> {
+        workspace.update(cx, |workspace, cx| {
+            workspace
+                .active_modal::<TextFinder>(cx)
+                .expect("text finder should be open")
+        })
+    }
+
+    fn match_lines(finder: &Entity<TextFinder>, cx: &mut VisualTestContext) -> Vec<u32> {
+        finder.read_with(cx, |finder, cx| {
+            finder
+                .picker
+                .read(cx)
+                .delegate
+                .matches
+                .iter()
+                .map(|search_match| search_match.line_number)
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    async fn test_resume_shows_the_last_finder_as_left(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = workspace_with_open_file(cx).await;
+
+        cx.dispatch_action(zed_actions::text_finder::Toggle);
+        cx.run_until_parked();
+        let finder = active_finder(&workspace, cx);
+        let picker = finder.read_with(cx, |finder, _| finder.picker.clone());
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("ONE", window, cx);
+        });
+        // Searches are debounced.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(match_lines(&finder, cx), [1, 2, 2]);
+
+        // Entries are the file header followed by the three matches.
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_selected_index(2, None, true, window, cx);
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.hide_modal(window, cx));
+        });
+        cx.run_until_parked();
+
+        // A line added above the matches, with another occurrence that a new search
+        // would find.
+        editor.update_in(cx, |editor, window, cx| {
+            editor.buffer().update(cx, |buffer, cx| {
+                buffer.edit(
+                    [(text::Point::zero()..text::Point::zero(), "// ONE\n")],
+                    None,
+                    cx,
+                );
+            });
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                selections.select_display_ranges([
+                    DisplayPoint::new(DisplayRow(0), 0)..DisplayPoint::new(DisplayRow(0), 0)
+                ]);
+            });
+        });
+
+        cx.dispatch_action(zed_actions::text_finder::Resume);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let resumed = active_finder(&workspace, cx);
+        assert_eq!(resumed.entity_id(), finder.entity_id());
+        assert_eq!(
+            match_lines(&resumed, cx),
+            [2, 3, 3],
+            "the matches should move with the edit, and no new search should run"
+        );
+        picker.read_with(cx, |picker, cx| {
+            assert_eq!(picker.delegate.selected_index, 2);
+            assert_eq!(picker.query(cx), "ONE");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_resume_with_a_selection_starts_a_new_search(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = workspace_with_open_file(cx).await;
+
+        cx.dispatch_action(zed_actions::text_finder::Toggle);
+        cx.run_until_parked();
+        let finder = active_finder(&workspace, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.hide_modal(window, cx));
+        });
+        cx.run_until_parked();
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                selections.select_display_ranges([
+                    DisplayPoint::new(DisplayRow(0), 11)..DisplayPoint::new(DisplayRow(0), 16)
+                ]);
+            });
+        });
+        cx.dispatch_action(zed_actions::text_finder::Resume);
+        cx.run_until_parked();
+
+        let opened = active_finder(&workspace, cx);
+        assert_ne!(opened.entity_id(), finder.entity_id());
+        opened.read_with(cx, |opened, cx| {
+            assert_eq!(opened.picker.read(cx).query(cx), "usize");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_finder_moved_to_project_search_is_not_resumable(cx: &mut TestAppContext) {
+        let (workspace, _editor, cx) = workspace_with_open_file(cx).await;
+
+        cx.dispatch_action(zed_actions::text_finder::Toggle);
+        cx.run_until_parked();
+        let finder = active_finder(&workspace, cx);
+        finder.update_in(cx, |finder, window, cx| {
+            finder.to_project_search(&ToProjectSearch, window, cx);
+        });
+        cx.run_until_parked();
+
+        assert!(!workspace.update_in(cx, |workspace, window, cx| {
+            workspace.resume_modal::<TextFinder>(window, cx, TextFinder::prepare_resume)
+        }));
     }
 
     fn query_language_name(delegate: &Delegate, cx: &App) -> Option<String> {

@@ -9080,6 +9080,20 @@ impl Workspace {
             .update(cx, |modal_layer, cx| modal_layer.hide_modal(window, cx))
     }
 
+    /// Shows the last closed modal of type `V` again, as it was left, after calling
+    /// `prepare` on it. Returns whether a modal of type `V` is now showing. See
+    /// [`ModalView::resumable`].
+    pub fn resume_modal<V: ModalView>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+        prepare: impl FnOnce(&mut V, &mut Window, &mut Context<V>),
+    ) -> bool {
+        self.modal_layer.update(cx, |modal_layer, cx| {
+            modal_layer.resume_modal(window, cx, prepare)
+        })
+    }
+
     fn reopen_last_picker(
         &mut self,
         _: &ReopenLastPicker,
@@ -18291,6 +18305,129 @@ mod tests {
                 .is_some()),
             "reopen triggered from within a dismissing modal should reveal the stash"
         );
+    }
+
+    struct ResumableTestModal {
+        focus_handle: FocusHandle,
+        prepared: usize,
+    }
+
+    impl ResumableTestModal {
+        fn new(_: &mut Window, cx: &mut Context<Self>) -> Self {
+            let focus_handle = cx.focus_handle();
+            register_reopenable_picker(&focus_handle, cx);
+            Self {
+                focus_handle,
+                prepared: 0,
+            }
+        }
+    }
+
+    impl EventEmitter<DismissEvent> for ResumableTestModal {}
+
+    impl Focusable for ResumableTestModal {
+        fn focus_handle(&self, _cx: &App) -> FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl ModalView for ResumableTestModal {
+        fn resumable(&self) -> bool {
+            true
+        }
+    }
+
+    impl Render for ResumableTestModal {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut Context<ResumableTestModal>,
+        ) -> impl IntoElement {
+            div().track_focus(&self.focus_handle)
+        }
+    }
+
+    #[gpui::test]
+    async fn test_resume_modal(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        let resume = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| -> bool {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.resume_modal::<ResumableTestModal>(window, cx, |modal, _, _| {
+                    modal.prepared += 1;
+                })
+            })
+        };
+        let hide = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.hide_modal(window, cx);
+            });
+            cx.executor().run_until_parked();
+        };
+
+        assert!(!resume(&workspace, cx), "nothing has been saved yet");
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_modal(window, cx, ResumableTestModal::new);
+        });
+        cx.executor().run_until_parked();
+        let original_id = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_modal::<ResumableTestModal>(cx)
+                .unwrap()
+                .entity_id()
+        });
+        hide(&workspace, cx);
+
+        // Opening and closing another picker replaces the shared stash but not the
+        // saved modal of this type.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_modal(window, cx, ReopenableTestModal::new);
+        });
+        cx.executor().run_until_parked();
+        hide(&workspace, cx);
+
+        assert!(resume(&workspace, cx));
+        cx.executor().run_until_parked();
+        let resumed = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<ResumableTestModal>(cx).unwrap()
+        });
+        assert_eq!(resumed.entity_id(), original_id);
+        assert_eq!(resumed.read_with(cx, |modal, _| modal.prepared), 1);
+
+        // Resuming the modal the shared stash also holds removes it from the stash, so
+        // a reopen requested while it shows doesn't bring it back once it closes.
+        hide(&workspace, cx);
+        assert!(resume(&workspace, cx));
+        cx.executor().run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.modal_layer.update(cx, |modal_layer, cx| {
+                modal_layer.reveal_stashed_modal(window, cx)
+            });
+        });
+        hide(&workspace, cx);
+        assert!(
+            workspace.read_with(cx, |workspace, cx| !workspace
+                .modal_layer
+                .read(cx)
+                .has_active_modal()),
+            "the resumed modal should stay closed"
+        );
+
+        // A modal that isn't resumable isn't saved.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_modal(window, cx, TestModal::new);
+        });
+        cx.executor().run_until_parked();
+        hide(&workspace, cx);
+        assert!(!workspace.update_in(cx, |workspace, window, cx| {
+            workspace.resume_modal::<TestModal>(window, cx, |_, _, _| {})
+        }));
     }
 
     #[gpui::test]

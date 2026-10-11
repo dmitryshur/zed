@@ -150,18 +150,7 @@ fn multibuffer_ranges_to_search_matches<'a>(
         };
         let buffer = multi_buffer.buffer(buffer_snapshot.remote_id())?;
 
-        let start_offset: usize = buffer_snapshot.summary_for_anchor(&text_range.start);
-        let end_offset: usize = buffer_snapshot.summary_for_anchor(&text_range.end);
-        let point = buffer_snapshot.offset_to_point(start_offset);
-
-        Some(SearchMatch {
-            path,
-            buffer,
-            anchor_range: text_range,
-            range: start_offset..end_offset,
-            match_start_byte_column: point.column,
-            line_number: point.row + 1,
-        })
+        Some(SearchMatch::new(path, buffer, text_range, buffer_snapshot))
     })
 }
 
@@ -403,6 +392,18 @@ impl Delegate {
             })
             .or_else(|| self.first_selectable_index())
             .unwrap_or(0);
+    }
+
+    /// Brings the matches up to date with edits made since they were found, without
+    /// searching again. Rows keep their order and the selection stays on its match.
+    pub(crate) fn refresh_matches(&mut self, cx: &App) {
+        for search_match in &mut self.matches {
+            search_match.refresh(cx);
+        }
+        for selected_match in &mut self.selected_matches {
+            selected_match.0.refresh(cx);
+        }
+        self.rebuild_entries();
     }
 
     fn first_selectable_index(&self) -> Option<usize> {
@@ -1493,19 +1494,13 @@ impl Delegate {
             });
             let mut matches = Vec::new();
             for anchor_range in ranges {
-                let start_offset: usize = buf.summary_for_anchor(&anchor_range.start);
-                let end_offset: usize = buf.summary_for_anchor(&anchor_range.end);
-                let point = buf.offset_to_point(start_offset);
-
                 if let Some(path) = &path {
-                    matches.push(SearchMatch {
-                        path: path.clone(),
-                        buffer: buffer.clone(),
-                        anchor_range: anchor_range.clone(),
-                        range: start_offset..end_offset,
-                        match_start_byte_column: point.column,
-                        line_number: point.row + 1,
-                    });
+                    matches.push(SearchMatch::new(
+                        path.clone(),
+                        buffer.clone(),
+                        anchor_range.clone(),
+                        buf,
+                    ));
                 }
             }
             matches

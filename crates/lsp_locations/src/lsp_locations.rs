@@ -12,8 +12,8 @@ use file_icons::FileIcons;
 use fuzzy::StringMatchCandidate;
 use gpui::{
     AnyElement, App, AppContext, AsyncWindowContext, Context, DismissEvent, DispatchPhase, Entity,
-    EventEmitter, FocusHandle, Focusable, HighlightStyle, StyledText, Subscription, Task,
-    TextStyle, WeakEntity, prelude::*,
+    EntityId, EventEmitter, FocusHandle, Focusable, HighlightStyle, StyledText, Subscription, Task,
+    TextStyle, WeakEntity, actions, prelude::*,
 };
 use language::{Buffer, HighlightId, LanguageAwareStyling};
 use picker::{Picker, PickerDelegate};
@@ -28,6 +28,15 @@ use workspace::item::ItemSettings;
 use workspace::notifications::NotificationId;
 use workspace::pane::NavigationEntry;
 use workspace::{ModalView, Toast, Workspace};
+
+actions!(
+    lsp_locations,
+    [
+        /// Reopens the last LSP results picker (references, definitions, …) as you left it,
+        /// or finds references at the cursor when none is saved.
+        Resume,
+    ]
+);
 
 pub fn init(cx: &mut App) {
     cx.observe_new(register).detach();
@@ -117,16 +126,43 @@ fn register(editor: &mut Editor, _window: Option<&mut Window>, cx: &mut Context<
         })
         .detach();
     editor
-        .register_action(move |action: &FindAllReferences, window, cx| {
-            handle_nav_action(
-                action.open_results_in,
-                LspPickerKind::References,
-                &handle,
-                window,
-                cx,
-            );
+        .register_action({
+            let handle = handle.clone();
+            move |action: &FindAllReferences, window, cx| {
+                handle_nav_action(
+                    action.open_results_in,
+                    LspPickerKind::References,
+                    &handle,
+                    window,
+                    cx,
+                );
+            }
         })
         .detach();
+    editor
+        .register_action(move |_: &Resume, window, cx| {
+            resume_picker(&handle, window, cx);
+        })
+        .detach();
+}
+
+/// Shows the last LSP results picker again as it was left, or opens a references
+/// picker for the editor when none is saved.
+fn resume_picker(editor: &WeakEntity<Editor>, window: &mut Window, cx: &mut App) {
+    let Some(workspace) = editor
+        .upgrade()
+        .and_then(|editor| editor.read(cx).workspace())
+    else {
+        return;
+    };
+    let resumed = workspace.update(cx, |workspace, cx| {
+        workspace.resume_modal::<LspLocationsPicker>(window, cx, |picker, window, cx| {
+            picker.prepare_resume(editor.clone(), window, cx);
+        })
+    });
+    if !resumed {
+        LspLocationsPicker::open_for_editor(LspPickerKind::References, editor.clone(), window, cx);
+    }
 }
 
 /// Either opens the picker for the editor, or propagates the action so the
@@ -443,9 +479,31 @@ impl LspLocationsPicker {
             _subscription: subscription,
         }
     }
+
+    /// Readies a picker that is shown again as it was left: jumps now start from
+    /// `editor`, since the one it was opened from may be gone, the rows are brought up to
+    /// date with edits made since it closed, and the filter text is selected.
+    fn prepare_resume(
+        &mut self,
+        editor: WeakEntity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.picker.update(cx, |picker, cx| {
+            picker.delegate.editor = editor;
+            picker.delegate.origin = None;
+            picker.delegate.refresh_matches(cx);
+            picker.select_query(window, cx);
+            cx.notify();
+        });
+    }
 }
 
-impl ModalView for LspLocationsPicker {}
+impl ModalView for LspLocationsPicker {
+    fn resumable(&self) -> bool {
+        true
+    }
+}
 
 impl EventEmitter<DismissEvent> for LspLocationsPicker {}
 
@@ -501,22 +559,7 @@ impl LspLocationsDelegate {
         editor: WeakEntity<Editor>,
         origin: Option<NavigationEntry>,
     ) -> Self {
-        // Match against the line text and the file path, mirroring the fuzzy
-        // matching every other Zed picker uses.
-        let candidates = all_matches
-            .iter()
-            .enumerate()
-            .map(|(index, location_match)| {
-                StringMatchCandidate::new(
-                    index,
-                    &format!(
-                        "{} {}",
-                        location_match.display_text,
-                        location_match.path.path.as_unix_str()
-                    ),
-                )
-            })
-            .collect();
+        let candidates = fuzzy_candidates(&all_matches);
         let matches = (0..all_matches.len()).collect();
         let mut this = Self {
             kind,
@@ -524,7 +567,7 @@ impl LspLocationsDelegate {
             editor,
             origin,
             all_matches,
-            candidates: Arc::new(candidates),
+            candidates,
             matches,
             entries: Vec::new(),
             selected_index: 0,
@@ -556,6 +599,33 @@ impl LspLocationsDelegate {
         self.entries = entries;
         self.max_line_number = max_line_number;
         self.selected_index = self.first_selectable_index().unwrap_or(0);
+    }
+
+    /// Brings every match up to date with edits made since the query ran, without
+    /// querying again. Rows keep their order and the selection stays where it was.
+    fn refresh_matches(&mut self, cx: &App) {
+        let mut snapshots: HashMap<EntityId, language::BufferSnapshot> = HashMap::default();
+        for location_match in &mut self.all_matches {
+            let snapshot = snapshots
+                .entry(location_match.buffer.entity_id())
+                .or_insert_with(|| location_match.buffer.read(cx).snapshot());
+            if let Some(refreshed) = build_location_match(
+                &location_match.buffer,
+                location_match.anchor_range.clone(),
+                snapshot,
+                cx,
+            ) {
+                *location_match = refreshed;
+            }
+        }
+        self.candidates = fuzzy_candidates(&self.all_matches);
+        self.max_line_number = self
+            .matches
+            .iter()
+            .filter_map(|&match_index| self.all_matches.get(match_index))
+            .map(|location_match| location_match.line_number)
+            .max()
+            .unwrap_or(0);
     }
 
     fn first_selectable_index(&self) -> Option<usize> {
@@ -605,8 +675,27 @@ impl LspLocationsDelegate {
     }
 }
 
+/// Matches against the line text and the file path, mirroring the fuzzy matching
+/// every other Zed picker uses.
+fn fuzzy_candidates(all_matches: &[LocationMatch]) -> Arc<Vec<StringMatchCandidate>> {
+    let candidates = all_matches
+        .iter()
+        .enumerate()
+        .map(|(index, location_match)| {
+            StringMatchCandidate::new(
+                index,
+                &format!(
+                    "{} {}",
+                    location_match.display_text,
+                    location_match.path.path.as_unix_str()
+                ),
+            )
+        })
+        .collect();
+    Arc::new(candidates)
+}
+
 fn build_location_matches(locations: &[Location], cx: &App) -> Vec<LocationMatch> {
-    use gpui::EntityId;
     let mut snapshots: HashMap<EntityId, language::BufferSnapshot> = HashMap::default();
     let mut matches = Vec::with_capacity(locations.len());
 
@@ -614,64 +703,12 @@ fn build_location_matches(locations: &[Location], cx: &App) -> Vec<LocationMatch
         let snapshot = snapshots
             .entry(location.buffer.entity_id())
             .or_insert_with(|| location.buffer.read(cx).snapshot());
-
-        let Some(file) = snapshot.file() else {
-            continue;
-        };
-        let path = ProjectPath {
-            worktree_id: file.worktree_id(cx),
-            path: file.path().clone(),
-        };
-
-        let start_offset: usize = snapshot.summary_for_anchor(&location.range.start);
-        let end_offset: usize = snapshot.summary_for_anchor(&location.range.end);
-        let row = snapshot.offset_to_point(start_offset).row;
-        let line_start = snapshot.point_to_offset(Point::new(row, 0));
-        let line_end = snapshot.point_to_offset(Point::new(row, snapshot.line_len(row)));
-        let full_line: String = snapshot.text_for_range(line_start..line_end).collect();
-
-        // The row shows the line with leading indentation trimmed. Offsets below
-        // are relative to that displayed text.
-        let display_text = full_line.trim_start().to_string();
-        let visible_start = line_end.saturating_sub(display_text.len());
-        let visible_end = line_end;
-
-        // Precompute syntax highlights for the displayed text so rendering a row
-        // never re-snapshots the buffer or re-runs highlighting.
-        let mut syntax_highlights = Vec::new();
-        let mut offset = 0;
-        for chunk in snapshot.chunks(
-            visible_start..visible_end,
-            LanguageAwareStyling {
-                tree_sitter: true,
-                diagnostics: false,
-            },
-        ) {
-            let chunk_len = chunk.text.len();
-            if let Some(id) = chunk.syntax_highlight_id {
-                syntax_highlights.push((offset..offset + chunk_len, id));
-            }
-            offset += chunk_len;
-        }
-
-        // The match span, clamped into the displayed text. `clamp` bounds each
-        // endpoint to the line; `min`/`max` then keep the range well-ordered even
-        // for a malformed/inverted LSP range (clamping alone preserves bounds but
-        // not `start <= end`).
-        let clamped_start = start_offset.clamp(visible_start, visible_end) - visible_start;
-        let clamped_end = end_offset.clamp(visible_start, visible_end) - visible_start;
-        let match_range = clamped_start.min(clamped_end)..clamped_start.max(clamped_end);
-
-        matches.push(LocationMatch {
-            path,
-            buffer: location.buffer.clone(),
-            anchor_range: location.range.clone(),
-            range: start_offset..end_offset,
-            display_text,
-            syntax_highlights,
-            match_range,
-            line_number: row + 1,
-        });
+        matches.extend(build_location_match(
+            &location.buffer,
+            location.range.clone(),
+            snapshot,
+            cx,
+        ));
     }
 
     // Group by file and order by position so the grouped display list is stable,
@@ -679,6 +716,71 @@ fn build_location_matches(locations: &[Location], cx: &App) -> Vec<LocationMatch
     matches.sort_by(|a, b| a.path.cmp(&b.path).then(a.range.start.cmp(&b.range.start)));
     matches.dedup_by(|a, b| a.path == b.path && a.range == b.range);
     matches
+}
+
+/// Builds the displayed row for one location. Returns `None` for a buffer without a
+/// file, which can't be shown or opened from the picker.
+fn build_location_match(
+    buffer: &Entity<Buffer>,
+    anchor_range: Range<Anchor>,
+    snapshot: &language::BufferSnapshot,
+    cx: &App,
+) -> Option<LocationMatch> {
+    let file = snapshot.file()?;
+    let path = ProjectPath {
+        worktree_id: file.worktree_id(cx),
+        path: file.path().clone(),
+    };
+
+    let start_offset: usize = snapshot.summary_for_anchor(&anchor_range.start);
+    let end_offset: usize = snapshot.summary_for_anchor(&anchor_range.end);
+    let row = snapshot.offset_to_point(start_offset).row;
+    let line_start = snapshot.point_to_offset(Point::new(row, 0));
+    let line_end = snapshot.point_to_offset(Point::new(row, snapshot.line_len(row)));
+    let full_line: String = snapshot.text_for_range(line_start..line_end).collect();
+
+    // The row shows the line with leading indentation trimmed. Offsets below
+    // are relative to that displayed text.
+    let display_text = full_line.trim_start().to_string();
+    let visible_start = line_end.saturating_sub(display_text.len());
+    let visible_end = line_end;
+
+    // Precompute syntax highlights for the displayed text so rendering a row
+    // never re-snapshots the buffer or re-runs highlighting.
+    let mut syntax_highlights = Vec::new();
+    let mut offset = 0;
+    for chunk in snapshot.chunks(
+        visible_start..visible_end,
+        LanguageAwareStyling {
+            tree_sitter: true,
+            diagnostics: false,
+        },
+    ) {
+        let chunk_len = chunk.text.len();
+        if let Some(id) = chunk.syntax_highlight_id {
+            syntax_highlights.push((offset..offset + chunk_len, id));
+        }
+        offset += chunk_len;
+    }
+
+    // The match span, clamped into the displayed text. `clamp` bounds each
+    // endpoint to the line; `min`/`max` then keep the range well-ordered even
+    // for a malformed/inverted LSP range (clamping alone preserves bounds but
+    // not `start <= end`).
+    let clamped_start = start_offset.clamp(visible_start, visible_end) - visible_start;
+    let clamped_end = end_offset.clamp(visible_start, visible_end) - visible_start;
+    let match_range = clamped_start.min(clamped_end)..clamped_start.max(clamped_end);
+
+    Some(LocationMatch {
+        path,
+        buffer: buffer.clone(),
+        anchor_range,
+        range: start_offset..end_offset,
+        display_text,
+        syntax_highlights,
+        match_range,
+        line_number: row + 1,
+    })
 }
 
 impl PickerDelegate for LspLocationsDelegate {
@@ -1113,6 +1215,158 @@ mod tests {
         assert_eq!(matches(&mut cx, "lx"), 1);
         assert_eq!(matches(&mut cx, "zzzz"), 0);
         assert_eq!(matches(&mut cx, ""), 2);
+    }
+
+    fn hide_picker(cx: &mut EditorLspTestContext) {
+        let workspace = cx.workspace.clone();
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                assert!(workspace.hide_modal(window, cx));
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_resume_reopens_the_last_picker_as_left(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let mut cx = rust_cx(
+            lsp::ServerCapabilities {
+                references_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.set_state(SOURCE);
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>(async move |params, _| {
+                let uri = params.text_document_position.text_document.uri;
+                Ok(Some(references(uri, &[(1, 8, 11), (2, 14, 17)])))
+            });
+
+        open(&mut cx, LspPickerKind::References);
+        let modal = active_picker(&mut cx).expect("multiple references should open the picker");
+        let picker = cx.update(|_window, cx| modal.read(cx).picker.clone());
+        // Entries are the file header followed by the two references.
+        cx.update(|window, cx| {
+            picker.update(cx, |picker, cx| {
+                picker.set_selected_index(2, None, true, window, cx);
+            });
+        });
+        hide_picker(&mut cx);
+
+        cx.update_editor(|editor, _window, cx| {
+            editor.buffer().update(cx, |buffer, cx| {
+                buffer.edit([(Point::zero()..Point::zero(), "// header\n")], None, cx);
+            });
+        });
+        cx.dispatch_action(Resume);
+        cx.run_until_parked();
+
+        let resumed = active_picker(&mut cx).expect("the picker should be resumed");
+        assert_eq!(resumed.entity_id(), modal.entity_id());
+        cx.update(|_window, cx| {
+            let delegate = &picker.read(cx).delegate;
+            assert_eq!(delegate.selected_index, 2);
+            let lines = delegate
+                .all_matches
+                .iter()
+                .map(|location_match| location_match.line_number)
+                .collect::<Vec<_>>();
+            assert_eq!(lines, [3, 4], "the rows should move with the edit");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_resume_without_saved_picker_finds_references(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let mut cx = rust_cx(
+            lsp::ServerCapabilities {
+                references_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.set_state(SOURCE);
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>(async move |params, _| {
+                let uri = params.text_document_position.text_document.uri;
+                Ok(Some(references(uri, &[(1, 8, 11), (2, 14, 17)])))
+            });
+
+        cx.dispatch_action(Resume);
+        cx.run_until_parked();
+
+        let modal = active_picker(&mut cx).expect("the references picker should open");
+        cx.update(|_window, cx| {
+            assert_eq!(
+                modal.read(cx).picker.read(cx).delegate.kind,
+                LspPickerKind::References
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_resumed_picker_jumps_from_the_resuming_editor(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let mut cx = rust_cx(lsp::ServerCapabilities::default(), cx).await;
+        cx.set_state(SOURCE);
+        let workspace = cx.workspace.clone();
+        let (buffer, project) = cx.update_editor(|editor, _window, cx| {
+            (
+                editor
+                    .buffer()
+                    .read(cx)
+                    .as_singleton()
+                    .expect("singleton buffer"),
+                editor.project().expect("project").clone(),
+            )
+        });
+
+        // A picker opened from another editor, which then goes away.
+        let other_editor = cx.update(|window, cx| {
+            cx.new(|cx| Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx))
+        });
+        cx.update(|window, cx| {
+            let snapshot = buffer.read(cx).snapshot();
+            let location = Location {
+                buffer: buffer.clone(),
+                range: snapshot.anchor_before(Point::new(2, 14))
+                    ..snapshot.anchor_after(Point::new(2, 17)),
+            };
+            let matches = build_location_matches(&[location], cx);
+            let other_editor = other_editor.downgrade();
+            workspace.update(cx, |workspace, cx| {
+                workspace.toggle_modal(window, cx, |window, cx| {
+                    LspLocationsPicker::new(
+                        LspPickerKind::References,
+                        matches,
+                        project,
+                        other_editor,
+                        None,
+                        window,
+                        cx,
+                    )
+                });
+            });
+        });
+        cx.run_until_parked();
+        hide_picker(&mut cx);
+        drop(other_editor);
+        cx.run_until_parked();
+
+        cx.dispatch_action(Resume);
+        cx.run_until_parked();
+        let modal = active_picker(&mut cx).expect("the picker should be resumed");
+        cx.update(|window, cx| {
+            modal.read(cx).picker.clone().update(cx, |picker, cx| {
+                picker.delegate.confirm(false, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.assert_editor_state(&SOURCE.replace('ˇ', "").replace("= abc", "= «abcˇ»"));
     }
 
     #[gpui::test]

@@ -410,6 +410,9 @@ pub mod text_finder {
         [
             /// Opens the Project Search Picker.
             Toggle,
+            /// Reopens the last Project Search Picker as you left it, or opens a new one when
+            /// text is selected or none is saved.
+            Resume,
         ]
     );
 }
