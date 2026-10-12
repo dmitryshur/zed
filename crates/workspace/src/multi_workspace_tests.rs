@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::item::test::TestItem;
+use crate::multi_workspace::CloseWorktree;
 use agent_settings::AgentSettings;
 use client::proto;
 use fs::{FakeFs, Fs};
@@ -1096,6 +1097,58 @@ async fn test_close_workspace_prefers_workspace_in_same_project_group(cx: &mut T
             "only the fallback workspace should remain in project group A"
         );
         assert_eq!(multi_workspace.project_group_keys(), vec![key_b, key_a]);
+    });
+}
+
+#[gpui::test]
+async fn test_close_worktree_closes_the_project_with_its_last_worktree(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project-a", json!({})).await;
+    fs.insert_tree("/project-b", json!({})).await;
+
+    let project_a_1 = Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
+    let project_a_2 = Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
+    let project_b = Project::test(fs, ["/project-b".as_ref()], cx).await;
+    let key_a = project_a_1.read_with(cx, |project, cx| project.project_group_key(cx));
+    let key_b = project_b.read_with(cx, |project, cx| project.project_group_key(cx));
+    let (multi_workspace, cx) = setup_multi_workspace(&[project_a_1, project_a_2, project_b], cx);
+
+    let [workspace_a_1, workspace_a_2] = multi_workspace
+        .read_with(cx, |multi_workspace, cx| {
+            multi_workspace
+                .workspaces_for_project_group(&key_a, cx)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .try_into()
+        .expect("project group A should have two workspaces");
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.activate(workspace_a_1.clone(), None, window, cx);
+    });
+
+    cx.dispatch_action(CloseWorktree);
+    cx.run_until_parked();
+    multi_workspace.read_with(cx, |multi_workspace, cx| {
+        assert_eq!(multi_workspace.workspace(), &workspace_a_2);
+        assert_eq!(
+            multi_workspace
+                .workspaces_for_project_group(&key_a, cx)
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![workspace_a_2.clone()],
+        );
+        assert!(multi_workspace.project_group_keys().contains(&key_a));
+    });
+
+    cx.dispatch_action(CloseWorktree);
+    cx.run_until_parked();
+    multi_workspace.read_with(cx, |multi_workspace, cx| {
+        assert_eq!(
+            multi_workspace.workspace().read(cx).project_group_key(cx),
+            key_b
+        );
+        assert_eq!(multi_workspace.project_group_keys(), vec![key_b.clone()]);
     });
 }
 

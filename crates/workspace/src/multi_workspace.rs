@@ -57,6 +57,9 @@ actions!(
         NewThread,
         /// Moves the active project to a new window.
         MoveProjectToNewWindow,
+        /// Closes the active worktree and switches to another open worktree of the same
+        /// project. Closes the whole project when no other worktree of it is open.
+        CloseWorktree,
     ]
 );
 
@@ -1092,6 +1095,21 @@ impl MultiWorkspace {
         }
 
         self.remove(workspaces, RemovalIntent::CloseProject, window, cx)
+    }
+
+    fn close_worktree(&mut self, _: &CloseWorktree, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = self.workspace().clone();
+        let group_key = workspace.read(cx).project_group_key(cx);
+        let has_other_worktree = self
+            .workspaces_for_project_group(&group_key, cx)
+            .any(|other| *other != workspace);
+        let task = if has_other_worktree {
+            self.remove([workspace], RemovalIntent::CloseProject, window, cx)
+        } else {
+            // Removing only the workspace would leave the project's row in the sidebar.
+            self.remove_project_group(&group_key, window, cx)
+        };
+        task.detach_and_log_err(cx);
     }
 
     /// Returns the nearest retained workspace outside the project group at
@@ -2323,6 +2341,7 @@ impl Render for MultiWorkspace {
                             }
                         }),
                     )
+                    .on_action(cx.listener(Self::close_worktree))
                     .on_action(
                         cx.listener(|this: &mut Self, _: &MoveProjectUp, _window, cx| {
                             let key = this.project_group_key_for_workspace(this.workspace(), cx);
